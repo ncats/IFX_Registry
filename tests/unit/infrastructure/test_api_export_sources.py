@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
+import requests
 
 from ifx_registry.application.contracts import FetchRequest, VersionProbeRequest
-from ifx_registry.domain.errors import SourceValidationError
+from ifx_registry.domain.errors import SourceAcquisitionError, SourceValidationError
 from ifx_registry.domain.models import SourceVersion
 from ifx_registry.infrastructure.http import (
     DownloadedResource,
@@ -127,6 +130,142 @@ def test_cure_exports_every_page_under_reserved_capture_version(tmp_path: Path) 
         {"X-API-Key": "test-cure-key"},
     ]
     assert delays == [0.5]
+
+
+def test_cure_isolates_poison_record_and_reports_incomplete_capture(tmp_path: Path) -> None:
+    class PoisonGateway(FakeApiGateway):
+        def get_json(self, url: str, *, timeout: float, headers=None) -> HttpJson:
+            self.json_get_headers.append(dict(headers or {}))
+            query = parse_qs(urlsplit(url).query)
+            offset = int(query.get("offset", ["0"])[0])
+            limit = int(query["limit"][0])
+            if offset <= 2 < offset + limit:
+                response = requests.Response()
+                response.status_code = 500
+                error = requests.HTTPError("500 Server Error", response=response)
+                raise SourceAcquisitionError(f"Could not read JSON from {url}") from error
+            end = min(offset + limit, 20)
+            return HttpJson(
+                {
+                    "count": 20,
+                    "results": [{"id": index} for index in range(offset, end)],
+                    "next": (
+                        f"{CURE_REPORTS_URL}?limit=16&offset={end}&sort=latest"
+                        if end < 20 else None
+                    ),
+                },
+                self._metadata(url),
+            )
+
+    gateway = PoisonGateway()
+    updates = []
+
+    class Progress:
+        def report(self, update):
+            updates.append(update)
+
+    source = CureCaseReportsSource(
+        gateway, "test-cure-key", clock=lambda: FIXED_NOW, sleeper=lambda _: None
+    )
+    snapshot = source.fetch(
+        FetchRequest(
+            tmp_path,
+            expected_version=SourceVersion("reports_20260909T141516Z"),
+            progress=Progress(),
+        )
+    )
+
+    assert snapshot.metadata["record_count"] == 19
+    assert snapshot.metadata["expected_count"] == 20
+    assert snapshot.metadata["capture_complete"] is False
+    assert snapshot.metadata["skipped_record_count"] == 1
+    assert snapshot.metadata["skipped_record_offsets"] == [2]
+    assert [
+        json.loads(line)["id"]
+        for line in snapshot.files[0].local_path.read_text().splitlines()
+    ] == [index for index in range(20) if index != 2]
+    assert "offsets [2]" in updates[-1].message
+    assert len(gateway.json_get_headers) > 3
+    assert all(headers == {"X-API-Key": "test-cure-key"} for headers in gateway.json_get_headers)
+
+
+def test_cure_retry_recovers_transient_http_500(tmp_path: Path) -> None:
+    class FlakyGateway(FakeApiGateway):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        def get_json(self, url: str, *, timeout: float, headers=None) -> HttpJson:
+            self.calls += 1
+            if self.calls < 3:
+                response = requests.Response()
+                response.status_code = 500
+                raise SourceAcquisitionError("CURE API returned HTTP 500") from requests.HTTPError(
+                    "500 Server Error", response=response
+                )
+            return HttpJson(
+                {"count": 1, "results": [{"id": 1}], "next": None}, self._metadata(url)
+            )
+
+    gateway = FlakyGateway()
+    source = CureCaseReportsSource(
+        gateway, "test-cure-key", clock=lambda: FIXED_NOW, sleeper=lambda _: None
+    )
+    snapshot = source.fetch(
+        FetchRequest(
+            tmp_path,
+            expected_version=SourceVersion("reports_20260909T141516Z"),
+        )
+    )
+    assert gateway.calls == 3
+    assert snapshot.metadata["capture_complete"] is True
+    assert snapshot.metadata["skipped_record_offsets"] == []
+
+
+def test_cure_does_not_skip_other_http_failures(tmp_path: Path) -> None:
+    class UnavailableGateway(FakeApiGateway):
+        def get_json(self, url: str, *, timeout: float, headers=None) -> HttpJson:
+            response = requests.Response()
+            response.status_code = 503
+            raise SourceAcquisitionError("CURE API unavailable") from requests.HTTPError(
+                "503 Service Unavailable", response=response
+            )
+
+    source = CureCaseReportsSource(
+        UnavailableGateway(), "test-cure-key", clock=lambda: FIXED_NOW
+    )
+    with pytest.raises(SourceAcquisitionError, match="unavailable"):
+        source.fetch(
+            FetchRequest(
+                tmp_path,
+                expected_version=SourceVersion("reports_20260909T141516Z"),
+            )
+        )
+
+
+def test_cure_does_not_publish_when_entire_page_fails(tmp_path: Path) -> None:
+    class BrokenGateway(FakeApiGateway):
+        def get_json(self, url: str, *, timeout: float, headers=None) -> HttpJson:
+            response = requests.Response()
+            response.status_code = 500
+            raise SourceAcquisitionError("CURE API returned HTTP 500") from requests.HTTPError(
+                "500 Server Error", response=response
+            )
+
+    source = CureCaseReportsSource(
+        BrokenGateway(),
+        "test-cure-key",
+        clock=lambda: FIXED_NOW,
+        sleeper=lambda _: None,
+    )
+    with pytest.raises(SourceValidationError, match="could not isolate an HTTP 500"):
+        source.fetch(
+            FetchRequest(
+                tmp_path,
+                expected_version=SourceVersion("reports_20260909T141516Z"),
+            )
+        )
+    assert not list(tmp_path.rglob("case_reports.jsonl"))
 
 
 def test_glygen_uses_listcache_id_for_check_and_download(tmp_path: Path) -> None:

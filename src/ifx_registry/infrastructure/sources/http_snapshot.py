@@ -30,6 +30,7 @@ class HttpFileSpec:
     name: str
     gzip_download: bool = False
     gzip_decompress: bool = False
+    expected_size: int | None = None
 
     def __post_init__(self) -> None:
         path = PurePosixPath(self.name)
@@ -39,6 +40,8 @@ class HttpFileSpec:
             raise ValueError("HTTP snapshot file URL must not be blank")
         if self.gzip_download and self.gzip_decompress:
             raise ValueError("HTTP snapshot file cannot compress and decompress the same download")
+        if self.expected_size is not None and self.expected_size <= 0:
+            raise ValueError("HTTP snapshot expected size must be positive")
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,7 +180,9 @@ class HttpSnapshotSource(SourceAdapter):
         return SourceValidationResult(version=version)
 
     def validate_confirmation(
-        self, version: SourceVersion, confirmed_version: SourceVersion,
+        self,
+        version: SourceVersion,
+        confirmed_version: SourceVersion,
     ) -> None:
         """Reject an upstream release change before committing staged downloads."""
         ensure_expected_version(self.dataset, confirmed_version, version)
@@ -204,19 +209,26 @@ class HttpSnapshotSource(SourceAdapter):
                     total=len(file_specs),
                 )
             )
-            resource = self._http.download(
-                file_spec.url,
-                (
-                    workspace.staging_path / f".{file_spec.name}.uncompressed"
-                    if file_spec.gzip_download
-                    else (
-                        workspace.staging_path / f".{file_spec.name}.compressed"
-                        if file_spec.gzip_decompress
-                        else workspace.staging_path / file_spec.name
-                    )
-                ),
-                timeout=request.timeout.total_seconds(),
+            destination = (
+                workspace.staging_path / f".{file_spec.name}.uncompressed"
+                if file_spec.gzip_download
+                else (
+                    workspace.staging_path / f".{file_spec.name}.compressed"
+                    if file_spec.gzip_decompress
+                    else workspace.staging_path / file_spec.name
+                )
             )
+            if file_spec.expected_size is not None:
+                resource = self._http.download_resumable(
+                    file_spec.url,
+                    destination,
+                    timeout=request.timeout.total_seconds(),
+                    expected_size=file_spec.expected_size,
+                )
+            else:
+                resource = self._http.download(
+                    file_spec.url, destination, timeout=request.timeout.total_seconds()
+                )
             if file_spec.gzip_download:
                 compressed_path = workspace.staging_path / file_spec.name
                 with resource.path.open("rb") as source_handle:

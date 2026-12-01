@@ -33,6 +33,9 @@ from ...fakes import FakeObjectStore
 class ExampleSource(SourceAdapter):
     _dataset = DatasetId("example", "records")
 
+    def __init__(self, warning: str | None = None):
+        self.warning = warning
+
     @property
     def dataset(self) -> DatasetId:
         return self._dataset
@@ -71,6 +74,7 @@ class ExampleSource(SourceAdapter):
                 ),
             ),
             downloaded_at=datetime.now(UTC),
+            metadata={"capture_warning": self.warning} if self.warning else {},
         )
 
 
@@ -84,6 +88,7 @@ class RecordingScheduler(AcquisitionScheduler):
 
 class ContentCheckedSource(ExampleSource):
     def __init__(self, digest: str):
+        super().__init__()
         self.digest = digest
 
     def discover_latest(self, request: VersionProbeRequest) -> SourceVersion:
@@ -97,14 +102,17 @@ class ContentCheckedSource(ExampleSource):
         )
 
 
-def _catalog() -> InMemorySourceCatalog:
-    source = ExampleSource()
+def _catalog(warning: str | None = None) -> InMemorySourceCatalog:
+    source = ExampleSource(warning)
     descriptor = SourceDescriptor(source.dataset, "Example Records", "Test records", 1)
     return InMemorySourceCatalog(((descriptor, source),))
 
 
-def test_acquisition_publishes_manifest_and_completes_job(tmp_path: Path) -> None:
-    catalog = _catalog()
+@pytest.mark.parametrize("warning", [None, "Skipped upstream offset 6682 (HTTP 500)"])
+def test_acquisition_publishes_manifest_and_completes_job(
+    tmp_path: Path, warning: str | None
+) -> None:
+    catalog = _catalog(warning)
     jobs = SQLiteAcquisitionJobStore(tmp_path / "jobs.sqlite3")
     objects = FakeObjectStore()
     snapshots = S3PublishedSnapshotRepository(objects)
@@ -124,6 +132,8 @@ def test_acquisition_publishes_manifest_and_completes_job(tmp_path: Path) -> Non
     completed = jobs.get(job.job_id)
     assert completed.status is AcquisitionStatus.SUCCEEDED
     assert completed.snapshot_id == "example:records:1"
+    if warning:
+        assert warning in completed.message
     published = snapshots.get(DatasetId("example", "records"), "1")
     assert published.manifest_uri == ("s3://test-registry/sources/example/records/1/manifest.yaml")
     assert objects.actions[-1] == (

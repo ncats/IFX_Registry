@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
@@ -109,6 +110,7 @@ from ifx_registry.infrastructure.version_check_store import SQLiteSourceVersionC
 from ifx_registry.presentation.web.catalog_cache import CachedCatalog, WebCatalogCache
 
 _WEB_ROOT = Path(__file__).parent
+_LOGGER = logging.getLogger(__name__)
 
 _SOURCE_DISPLAY_NAMES = {
     "antibodypedia": "Antibodypedia",
@@ -180,6 +182,8 @@ class WebSettings:
     aws_external_id: str | None = None
     aws_credentials: Path | None = None
     cure_credentials: Path | None = None
+    chembl_credentials: Path | None = None
+    chembl_schema: str | None = None
     display_timezone: str = "America/New_York"
     version_check_ttl_seconds: int = 7 * 24 * 60 * 60
 
@@ -220,6 +224,10 @@ class WebSettings:
             cure_credentials=(
                 Path(value) if (value := os.environ.get("IFX_REGISTRY_CURE_CREDENTIALS")) else None
             ),
+            chembl_credentials=(
+                Path(value) if (value := os.environ.get("IFX_REGISTRY_CHEMBL_CREDENTIALS")) else None
+            ),
+            chembl_schema=os.environ.get("IFX_REGISTRY_CHEMBL_SCHEMA"),
             display_timezone=os.environ.get(
                 "IFX_REGISTRY_DISPLAY_TIMEZONE", "America/New_York"
             ),
@@ -287,7 +295,11 @@ def build_services(settings: WebSettings) -> WebServices:
         else None
     )
     sources = YamlSourceCatalogLoader(
-        BuiltInSourceFactory(http, cure_api_key=cure_api_key)
+        BuiltInSourceFactory(
+            http, cure_api_key=cure_api_key,
+            chembl_credentials=settings.chembl_credentials,
+            chembl_schema=settings.chembl_schema,
+        )
     ).load(
         settings.source_configuration
     )
@@ -519,6 +531,9 @@ def create_app(
             registry_error_status = 503
         except RegistryError as error:
             check_error = str(error)
+        except Exception as error:
+            _LOGGER.exception("Source version check failed for %s", dataset)
+            check_error = f"{type(error).__name__}: {error}"
         assessment = None
         if checked_version is not None and registry_error is None:
             assessment = resolved_services.assess_source_update.execute(
@@ -1105,6 +1120,9 @@ def create_app(
             )
         except RegistryError as error:
             check_error = str(error)
+        except Exception as error:
+            _LOGGER.exception("Source version check failed for %s", dataset)
+            check_error = f"{type(error).__name__}: {error}"
         return templates.TemplateResponse(
             request=request,
             name="partials/source_row.html",
@@ -1390,6 +1408,8 @@ def main() -> None:
     parser.add_argument("--s3-prefix", default=defaults.s3_prefix)
     parser.add_argument("--aws-credentials", type=Path, default=defaults.aws_credentials)
     parser.add_argument("--cure-credentials", type=Path, default=defaults.cure_credentials)
+    parser.add_argument("--chembl-credentials", type=Path, default=defaults.chembl_credentials)
+    parser.add_argument("--chembl-schema", default=defaults.chembl_schema)
     parser.add_argument("--display-timezone", default=defaults.display_timezone)
     parser.add_argument("--state-dir", type=Path, default=defaults.state_directory)
     parser.add_argument(
@@ -1413,6 +1433,8 @@ def main() -> None:
         aws_external_id=defaults.aws_external_id,
         aws_credentials=arguments.aws_credentials,
         cure_credentials=arguments.cure_credentials,
+        chembl_credentials=arguments.chembl_credentials,
+        chembl_schema=arguments.chembl_schema,
         display_timezone=arguments.display_timezone,
         version_check_ttl_seconds=defaults.version_check_ttl_seconds,
     )

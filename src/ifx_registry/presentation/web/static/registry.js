@@ -21,6 +21,9 @@ function initializeAsyncForms(root = document) {
                     headers: {"X-Requested-With": "IFX-Registry"},
                 });
                 const html = await response.text();
+                if (!response.headers.get("content-type")?.includes("text/html")) {
+                    throw new Error(`HTTP ${response.status}: ${html.trim() || response.statusText}`);
+                }
                 const target = document.querySelector(form.dataset.target);
                 if (!target) throw new Error("The page could not find the update target.");
 

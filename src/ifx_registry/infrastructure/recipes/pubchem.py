@@ -447,14 +447,26 @@ class RequestsPubchemCompoundClient:
 
 
 class PubchemCompoundRecordsRecipe(DerivedRecipe):
-    def __init__(self, client: PubchemCompoundClient | None = None):
+    def __init__(
+        self,
+        client: PubchemCompoundClient | None = None,
+        *,
+        cid_set_dataset: DatasetId | None = None,
+        dataset: DatasetId | None = None,
+    ):
         self._client = client or RequestsPubchemCompoundClient()
+        self._cid_set_dataset = cid_set_dataset or DatasetId("pubchem", "compound_cid_set")
+        self._dataset = dataset or DatasetId("pubchem", "compound_records")
 
     @property
     def descriptor(self) -> DerivedRecipeDescriptor:
         return DerivedRecipeDescriptor(
-            dataset=DatasetId("pubchem", "compound_records"),
-            display_name="PubChem compound records",
+            dataset=self._dataset,
+            display_name=(
+                "PubChem DRUGS compound records"
+                if self._dataset.dataset.startswith("drug_")
+                else "PubChem compound records"
+            ),
             description=(
                 "Retrieves canonical PubChem compound records for an exact registered "
                 "compound CID set."
@@ -465,7 +477,7 @@ class PubchemCompoundRecordsRecipe(DerivedRecipe):
                     "compound_cids",
                     "PubChem compound CID set",
                     SnapshotKind.DERIVED,
-                    DatasetId("pubchem", "compound_cid_set"),
+                    self._cid_set_dataset,
                 ),
             ),
             producer=ProducerIdentity(
@@ -799,11 +811,24 @@ def _merge_service_evidence(
 
 
 class PubchemCidMolecularInfoRecipe(DerivedRecipe):
+    def __init__(
+        self,
+        *,
+        records_dataset: DatasetId | None = None,
+        dataset: DatasetId | None = None,
+    ):
+        self._records_dataset = records_dataset or DatasetId("pubchem", "compound_records")
+        self._dataset = dataset or DatasetId("pubchem", "cid_molecular_info")
+
     @property
     def descriptor(self) -> DerivedRecipeDescriptor:
         return DerivedRecipeDescriptor(
-            dataset=DatasetId("pubchem", "cid_molecular_info"),
-            display_name="PubChem molecular information",
+            dataset=self._dataset,
+            display_name=(
+                "PubChem DRUGS molecular information"
+                if self._dataset.dataset.startswith("drug_")
+                else "PubChem molecular information"
+            ),
             description=(
                 "Extracts identifiers, structures, formulas, masses, and names from "
                 "registered PubChem compound records."
@@ -814,7 +839,7 @@ class PubchemCidMolecularInfoRecipe(DerivedRecipe):
                     "compound_records",
                     "PubChem compound records",
                     SnapshotKind.DERIVED,
-                    DatasetId("pubchem", "compound_records"),
+                    self._records_dataset,
                 ),
             ),
             producer=ProducerIdentity(

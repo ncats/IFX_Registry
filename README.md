@@ -270,6 +270,18 @@ recover rows below 5 from this export. They update their exact pin only after
 validating the new rows and graph output. Registry cannot automatically check whether a newer
 ChEMBL database exists, so freshness remains a manual check.
 
+### ChEMBL DRUGS SQL export in the web UI
+
+The `chembl:drug_harmonizer_exports` source adapter reads the configured ChEMBL SQL mirror and captures clinical molecules, synonyms, ATC codes, activity candidates matching the existing API acquisition query, and human target/component mappings. The activity table retains records that the DRUGS harmonizer may reject; acceptance and rejection reasons remain in the harmonizer. SQL document PubMed IDs are included as `document_pubmed_id`; the API activity capture has no `pubmed_id` field, so ingest must not silently map the extra SQL field into that API key. Start the Registry web app with `--chembl-credentials /path/to/chembl_credentials.yaml --chembl-schema chembl37` (or the corresponding `IFX_REGISTRY_CHEMBL_CREDENTIALS` and `IFX_REGISTRY_CHEMBL_SCHEMA` environment variables). The schema is required explicitly and must not appear in the credential file. The credentials are read-only and are never included in the snapshot.
+
+In the catalog, open **ChEMBL DRUGS SQL Export**, check its version, then choose **Download and register**. Registry runs the SQL export and publishes `chembl:drug_harmonizer_exports:chembl37-export1` with five compressed TSVs, the SQL, and a JSON contract. The check reads the configured mirror's release row; it does not discover newer EBI releases. See [the ChEMBL 37 comparison](designs/chembl_drugs_export_parity_2026-11-12.md) for the API parity results and remaining output comparisons before switching DRUGS.
+
+### UniChem DRUGS tables and projection
+
+The `unichem:table_dumps` source pins UniChem's original `structure.tsv.gz`, `reference.tsv.gz`, and `source.tsv.gz` together. A version check sends `HEAD` requests for all three files and compares their `Last-Modified`, `Content-Length`, and `ETag` metadata; it does not download the tables. **Download and register** then acquires the full compressed files (about 15 GB total for the 2026-11-07 publication) and records their CC BY 4.0 license. The UniChem adapter downloads the large files through verified HTTPS byte ranges and the Registry's multipart upload path publishes the large structure file. UniChem publishes these dumps weekly; the three files are checked together so a change during acquisition fails instead of creating a mixed snapshot.
+
+The managed `unichem:drug_inchikey_mappings` recipe takes exact pins for the UniChem tables, ChEBI ontology, ChEMBL DRUGS export, IUPHAR ligands, DrugCentral export, GSRS public dump, and the derived `pubchem:drug_cid_molecular_info`. It collects every valid candidate InChIKey without a cap, joins selected UniChem `STRUCTURE` UCIs to current (`ASSIGMENT=1`) `REFERENCE` rows, and uses `SOURCE` names for the five source families consumed by the DRUGS harmonizer. It writes `unichem_inchikey_mappings.jsonl.gz`, `unichem_sources.json`, and `unichem_candidate_universe_receipt.json`. The JSONL fields match Jessica's existing UniChem transformer input; the mapping projection retains only source names it consumes. GSRS `structure.hash` keys are checked against molfile-derived InChIKeys and stereo controls before inclusion. The recipe needs RDKit in the Registry server. The raw tables remain independently pinned and reusable for other projections.
+
 For a source that requires a license to use, pass its name as `license="OMIM"`
 or `license="UMLS"`. Registry records the requirement with that exact snapshot
 and marks it in the catalog. This is informational metadata; it does not grant
@@ -288,6 +300,14 @@ installed recipes build:
 - `pubchem:compound_records` from an exact CID-set version plus live, recorded
   PubChem PUG REST observations;
 - `pubchem:cid_molecular_info` from exact compound records;
+- `pubchem:drug_compound_cid_set` from exact ChEBI, ChEMBL DRUGS export,
+  IUPHAR, DrugCentral, and GSRS versions, using the same
+  `pubchem_compound_cids.tsv` format as the general CID set;
+- `pubchem:drug_compound_records` from that exact DRUGS CID set and live,
+  recorded PubChem PUG REST observations, using the same record-batch and
+  manifest formats as the general compound records;
+- `pubchem:drug_cid_molecular_info` from those DRUGS records, using the same
+  `cid_molecular_info.tsv` columns as the general molecular-information export;
 - `ncbi:human_gene_identifier_mappings` from an exact NCBI Gene identifier
   mapping snapshot, filtered to human records;
 - `ensembl:uniprot_isoform_xrefs` from exact Ensembl BioMart and UniProt
@@ -304,6 +324,19 @@ chunks through temporary storage and retain only human records, avoiding a
 second permanent copy of the very large global compendia.
 
 The reusable ChEBI preparation is the remaining legacy recipe to migrate.
+
+For the DRUGS PubChem projection, `cid_molecular_info.tsv` supplies all fields
+currently read by the IFX_Harmonizers PubChem transformer: `cid` maps to `CID`,
+`title` to `Title`, `molecular_formula` to `MolecularFormula`, `inchi` to
+`InChI`, `inchikey` to `InChIKey`, `isomeric_smiles` to the stereo-aware
+`SMILES`, and `canonical_smiles` to `ConnectivitySMILES`. The transformer may
+read the TSV directly instead of downloading a JSONL property capture. Its
+`smiles` fallback should prefer `isomeric_smiles` and then
+`canonical_smiles`. The Registry's CID-set TSV and record manifest preserve
+the evidence and exact dependency chain for the final projection. A ChEMBL
+export pin is required even though the current clinical export contributes no
+PubChem CIDs; its columns are checked so that a future CID field cannot be
+silently ignored.
 
 PubChem requests are sent in batches of 100 and are paced at no more than four
 requests per second. Transient network, HTTP 429, HTTP 5xx, invalid JSON, and
@@ -713,6 +746,11 @@ starting the service; the directory is ignored by Git, the file is mounted
 read-only, and credentials are never entered through the web page or stored in
 artifact manifests.
 
+The ChEMBL DRUGS SQL export also needs `secrets/chembl_credentials.yaml` in
+Compose. It is mounted read-only and exposed to the app through
+`IFX_REGISTRY_CHEMBL_CREDENTIALS`. Compose sets the separate required
+`IFX_REGISTRY_CHEMBL_SCHEMA=chembl37`.
+
 For local Python development without containers:
 
 ```bash
@@ -840,6 +878,25 @@ original release number and rechecks the README before committing. Existing
 release-only snapshots remain available for materialization; new acquisition
 requires the dated version. This detects changes advertised by the README,
 not silent content changes that preserve both its release and update date.
+
+## GSRS public substance dump
+
+`gsrs:public_dump:<YYYY-MM-DD>` snapshots retain the original dated `.gsrs`
+gzip file from the [GSRS downloads page](https://gsrs.ncats.nih.gov/downloads/).
+The GSRS site embeds its dated dump listing in its current JavaScript bundle;
+Registry reads that listing to discover the newest advertised date and record
+count, then checks the corresponding download URL. Acquisition checks an
+operator-supplied expected version before downloading, validates every JSON
+substance row and the advertised record count, and rechecks the listing and
+file modification time before publishing. A malformed site listing or changed
+file stops acquisition.
+
+The current GSRS server reports `Content-Length: 0` to `HEAD` requests even
+though the download contains data, so Registry validates the downloaded gzip
+instead of using that header as a file-size check. A silent replacement under
+the same dated filename will not become a new version; if the site's release
+date is unchanged, operators must compare file checksums before treating a
+same-date replacement as an immutable snapshot.
 
 ## Pathway acquisition contracts
 

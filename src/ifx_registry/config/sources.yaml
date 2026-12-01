@@ -264,6 +264,21 @@ sources:
     display_name: ChEBI Full Ontology
     description: Chemical entities, definitions, synonyms, and ontology relationships from ChEBI.
 
+  - adapter: chembl_drugs_sql
+    enabled: true
+    display_name: ChEMBL DRUGS SQL Export
+    description: >-
+      Read-only ChEMBL release export of clinical molecules, synonyms, ATC codes,
+      full API-equivalent activity candidates, and human target components with
+      UniProt and gene-symbol mappings. Includes document PubMed IDs as SQL
+      provenance. The SQL mirror lacks API molecule cross-references; the export
+      contract records that limitation.
+
+  - adapter: gsrs_public_dump
+    enabled: true
+    display_name: GSRS Public Substance Dump
+    description: Dated public GSRS substance export, preserved as the original gzip file.
+
   - adapter: bioplex_ppi
     enabled: true
     display_name: BioPlex
@@ -328,6 +343,11 @@ sources:
     enabled: true
     display_name: TIGA Gene–Trait Associations
     description: Integrated gene–trait association statistics and provenance from TIGA.
+
+  - adapter: unichem_table_dumps
+    enabled: true
+    display_name: UniChem Table Dumps
+    description: Weekly STRUCTURE, REFERENCE, and SOURCE tables from UniChem.
 
   - adapter: surechembl_patent_discovery
     enabled: true

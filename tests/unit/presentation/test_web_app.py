@@ -86,6 +86,7 @@ class WebExampleSource(SourceAdapter):
     def __init__(self, latest_version: str = "2026-09") -> None:
         self.latest_version = latest_version
         self.fail_version_check = False
+        self.fail_missing_driver = False
 
     @property
     def dataset(self) -> DatasetId:
@@ -108,6 +109,8 @@ class WebExampleSource(SourceAdapter):
         return ("https://example.org/version",)
 
     def discover_latest(self, request: VersionProbeRequest) -> SourceVersion:
+        if self.fail_missing_driver:
+            raise ModuleNotFoundError("No module named 'pymysql'")
         if self.fail_version_check:
             raise SourceValidationError("Example release metadata is unavailable")
         return SourceVersion(self.latest_version)
@@ -699,6 +702,21 @@ async def test_version_check_and_acquisition_work_through_ui(tmp_path: Path) -> 
             assert "Latest registered" in failed_check.text
             assert "2026-09" in failed_check.text
 
+            source.fail_version_check = False
+            source.fail_missing_driver = True
+            for path, element, detailed in (
+                ("/sources/example/records/check", '<tr class="source-row"', True),
+                ("/datasets/example/records/check", 'id="dataset-update"', True),
+                ("/datasets/example/records/catalog-check", 'id="catalog-update-example-records"', False),
+            ):
+                failed = await client.post(path)
+                assert failed.status_code == 502
+                assert element in failed.text
+                if detailed:
+                    assert "ModuleNotFoundError" in failed.text
+                    assert "pymysql" in failed.text
+            source.fail_missing_driver = False
+
             snapshot = await client.get("/datasets/source/example/records/2026-09")
             assert snapshot.status_code == 200
             assert "records.tsv" in snapshot.text
@@ -1065,6 +1083,7 @@ async def test_catalog_and_details_distinguish_source_derived_and_external(
                     "https://example.org/source.tsv",
                 ),
             ),
+            license="CC-BY-4.0",
         )
     )
     external = S3ExternalDatasetVersionRepository(objects).publish(
@@ -1169,6 +1188,8 @@ async def test_catalog_and_details_distinguish_source_derived_and_external(
     assert "dependency-preview" not in catalog.text
     assert "1 latest registered · 1 older" not in catalog.text
     assert source_detail.status_code == 200
+    assert 'aria-label="License required: CC-BY-4.0"' not in source_detail.text
+    assert "<span>License</span><strong>CC-BY-4.0</strong>" in source_detail.text
     assert 'aria-label="License required: OMIM"' not in source_detail.text
     assert 'aria-label="License required: OMIM"' in source_overview.text
     assert 'aria-label="License required: OMIM"' in licensed_detail.text

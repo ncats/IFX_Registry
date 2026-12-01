@@ -182,12 +182,16 @@ class AcquireSourceSnapshot:
 
             completed_at = datetime.now(UTC)
             current = self._jobs.get(job_id)
+            message = "Downloaded, validated, and registered in the Registry"
+            capture_warning = snapshot.metadata.get("capture_warning")
+            if isinstance(capture_warning, str) and capture_warning.strip():
+                message = f"{message}. {capture_warning}"
             self._jobs.save(
                 replace(
                     current,
                     status=AcquisitionStatus.SUCCEEDED,
                     stage="complete",
-                    message="Downloaded, validated, and registered in the Registry",
+                    message=message,
                     snapshot_id=published.snapshot_id,
                     updated_at=completed_at,
                     completed_at=completed_at,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 
 from ifx_registry.application.ports.source import SourceAdapter
 from ifx_registry.domain.errors import SourceConfigurationError
@@ -21,14 +22,17 @@ from ifx_registry.infrastructure.sources.babel import (
 )
 from ifx_registry.infrastructure.sources.babel_disease import BabelDiseaseCompendiumSource
 from ifx_registry.infrastructure.sources.chebi import CHEBI_FILES, ChebiFullOntologySource
+from ifx_registry.infrastructure.sources.chembl_drugs_export import TABLES as CHEMBL_DRUGS_TABLES
+from ifx_registry.infrastructure.sources.chembl_drugs_source import ChemblDrugsSqlSource
 from ifx_registry.infrastructure.sources.ensembl import (
     ENSEMBL_EXPORTS,
     EnsemblHumanBioMartSource,
 )
 from ifx_registry.infrastructure.sources.ensembl_ftp import EnsemblHumanFtpSource
 from ifx_registry.infrastructure.sources.go import GoOntologySource
-from ifx_registry.infrastructure.sources.icd10cm import CdcIcd10CmSource
+from ifx_registry.infrastructure.sources.gsrs import GsrsPublicDumpSource
 from ifx_registry.infrastructure.sources.hgnc import HgncCompleteSetSource
+from ifx_registry.infrastructure.sources.icd10cm import CdcIcd10CmSource
 from ifx_registry.infrastructure.sources.inspected_files import (
     INSPECTED_FILE_SOURCES,
     InspectedFileSource,
@@ -43,12 +47,12 @@ from ifx_registry.infrastructure.sources.mane import ManeHumanSummarySource
 from ifx_registry.infrastructure.sources.monarch import MonarchGeneDiseaseSource
 from ifx_registry.infrastructure.sources.ncbi import NcbiHumanGeneInfoSource
 from ifx_registry.infrastructure.sources.ncbi_gene2go import NcbiGene2GoSource
-from ifx_registry.infrastructure.sources.ncbi_medgen import MEDGEN_FILES, NcbiMedGenSource
-from ifx_registry.infrastructure.sources.ncbi_mim2gene_medgen import NcbiMim2geneMedgenSource
 from ifx_registry.infrastructure.sources.ncbi_gene_mappings import (
     NCBI_GENE_MAPPING_FILES,
     NcbiGeneIdentifierMappingsSource,
 )
+from ifx_registry.infrastructure.sources.ncbi_medgen import MEDGEN_FILES, NcbiMedGenSource
+from ifx_registry.infrastructure.sources.ncbi_mim2gene_medgen import NcbiMim2geneMedgenSource
 from ifx_registry.infrastructure.sources.orphanet import OrphanetOrdoSource
 from ifx_registry.infrastructure.sources.panther_pathways import PantherPathwaysSource
 from ifx_registry.infrastructure.sources.reactome import (
@@ -60,6 +64,8 @@ from ifx_registry.infrastructure.sources.release_sources import (
     ReleaseHttpSource,
     ReleaseSourceDefinition,
 )
+from ifx_registry.infrastructure.sources.unichem import UnichemTableDumpsSource
+from ifx_registry.infrastructure.sources.unichem_parallel_gateway import UnichemParallelGateway
 from ifx_registry.infrastructure.sources.uniprot import (
     UNIPROT_FILES,
     UNIPROT_GENE_CENTRIC_FILES,
@@ -106,6 +112,8 @@ class BuiltInSourceFactory:
         http: HttpGateway,
         *,
         cure_api_key: str | None = None,
+        chembl_credentials: Path | None = None,
+        chembl_schema: str | None = None,
         definitions: Mapping[str, SourceFactoryDefinition] | None = None,
     ):
         self._http = http
@@ -139,34 +147,45 @@ class BuiltInSourceFactory:
                     expected_file_count=2,
                 ),
                 "uniprot_human_uniref100_sparql": SourceFactoryDefinition(
-                    UniProtHumanUniRef100Source, expected_file_count=4,
+                    UniProtHumanUniRef100Source,
+                    expected_file_count=4,
                 ),
                 "uniprot_human_ensembl_isoform_xrefs_sparql": SourceFactoryDefinition(
-                    UniProtHumanEnsemblIsoformXrefsSource, expected_file_count=4,
+                    UniProtHumanEnsemblIsoformXrefsSource,
+                    expected_file_count=4,
                 ),
                 "ensembl_human_ftp": SourceFactoryDefinition(
-                    EnsemblHumanFtpSource, expected_file_count=12,
+                    EnsemblHumanFtpSource,
+                    expected_file_count=12,
                 ),
                 "ensembl_human_biomart": SourceFactoryDefinition(
                     EnsemblHumanBioMartSource,
                     expected_file_count=len(ENSEMBL_EXPORTS),
                 ),
                 "go_ontology": SourceFactoryDefinition(GoOntologySource, expected_file_count=2),
+                "chembl_drugs_sql": SourceFactoryDefinition(
+                    lambda _http: ChemblDrugsSqlSource(chembl_credentials, chembl_schema),
+                    expected_file_count=len(CHEMBL_DRUGS_TABLES) + 2,
+                ),
+                "gsrs_public_dump": SourceFactoryDefinition(
+                    GsrsPublicDumpSource, expected_file_count=1
+                ),
+                "unichem_table_dumps": SourceFactoryDefinition(
+                    lambda http: UnichemTableDumpsSource(UnichemParallelGateway(http)),
+                    expected_file_count=3,
+                ),
                 "monarch_gene_disease_associations": SourceFactoryDefinition(
                     MonarchGeneDiseaseSource, expected_file_count=1
                 ),
-                "cdc_icd10cm": SourceFactoryDefinition(
-                    CdcIcd10CmSource, expected_file_count=1
-                ),
-                "orphanet_ordo": SourceFactoryDefinition(
-                    OrphanetOrdoSource, expected_file_count=1
-                ),
+                "cdc_icd10cm": SourceFactoryDefinition(CdcIcd10CmSource, expected_file_count=1),
+                "orphanet_ordo": SourceFactoryDefinition(OrphanetOrdoSource, expected_file_count=1),
                 "hgnc_complete_set": SourceFactoryDefinition(
                     HgncCompleteSetSource,
                     expected_file_count=1,
                 ),
                 "ncbi_mane_human_summary": SourceFactoryDefinition(
-                    ManeHumanSummarySource, expected_file_count=1,
+                    ManeHumanSummarySource,
+                    expected_file_count=1,
                 ),
                 "ncbi_human_gene_info": SourceFactoryDefinition(
                     NcbiHumanGeneInfoSource,
@@ -178,10 +197,12 @@ class BuiltInSourceFactory:
                     expected_file_count=len(NCBI_GENE_MAPPING_FILES),
                 ),
                 "ncbi_medgen": SourceFactoryDefinition(
-                    NcbiMedGenSource, expected_file_count=len(MEDGEN_FILES),
+                    NcbiMedGenSource,
+                    expected_file_count=len(MEDGEN_FILES),
                 ),
                 "ncbi_mim2gene_medgen": SourceFactoryDefinition(
-                    NcbiMim2geneMedgenSource, expected_file_count=1,
+                    NcbiMim2geneMedgenSource,
+                    expected_file_count=1,
                 ),
                 "babel_human_gene_compendium": SourceFactoryDefinition(
                     build_babel_gene_source,

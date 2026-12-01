@@ -15,13 +15,15 @@ from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath
 from time import sleep
 from typing import Any
-from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
+
+import requests
 
 from ifx_registry.application.contracts import FetchRequest, VersionProbeRequest
 from ifx_registry.application.ports.source import SourceAdapter
 from ifx_registry.application.progress import ProgressUpdate
 from ifx_registry.application.versioning import ensure_expected_version
-from ifx_registry.domain.errors import SourceValidationError
+from ifx_registry.domain.errors import SourceAcquisitionError, SourceValidationError
 from ifx_registry.domain.models import DatasetId, SnapshotFile, SourceSnapshot, SourceVersion
 from ifx_registry.infrastructure.http import HttpGateway
 from ifx_registry.infrastructure.workspace import SnapshotWorkspace
@@ -226,6 +228,7 @@ def _sha256(path: Path) -> str:
 CURE_REPORTS_URL = "https://cure-api.ncats.io/v2/reports"
 CURE_FIRST_PAGE = f"{CURE_REPORTS_URL}?{urlencode({'limit': 16, 'sort': 'latest'})}"
 CURE_PAGE_DELAY_SECONDS = 0.5
+CURE_PAGE_ATTEMPTS = 3
 
 
 class CureCaseReportsSource(RequestedCaptureSource):
@@ -297,6 +300,7 @@ class CureCaseReportsSource(RequestedCaptureSource):
         total_written = 0
         expected_count: int | None = None
         visited: set[str] = set()
+        skipped_offsets: list[int] = []
         with destination.open("w", encoding="utf-8") as handle:
             while next_url:
                 next_url = _safe_cure_page_url(next_url)
@@ -305,17 +309,13 @@ class CureCaseReportsSource(RequestedCaptureSource):
                 if len(visited) >= 10_000:
                     raise SourceValidationError("CURE reports pagination exceeded 10,000 pages")
                 visited.add(next_url)
-                requested_urls.append(next_url)
-                response = self._http.get_json(
-                    next_url,
-                    timeout=request.timeout.total_seconds(),
-                    headers=self._request_headers,
+                payload, results, skipped = self._read_cure_page(
+                    next_url, request.timeout.total_seconds(), requested_urls
                 )
-                payload = _require_mapping(response.payload, "CURE reports response")
+                skipped_offsets.extend(skipped)
                 page_count += 1
                 if expected_count is None and isinstance(payload.get("count"), int):
                     expected_count = int(payload["count"])
-                results = _cure_results(payload)
                 for item in results:
                     if not isinstance(item, Mapping):
                         raise SourceValidationError("CURE reports contained a non-object item")
@@ -330,30 +330,102 @@ class CureCaseReportsSource(RequestedCaptureSource):
                         expected_count,
                     )
                 )
-                next_value = payload.get("next")
-                next_url = (
-                    urljoin(next_url, next_value)
-                    if isinstance(next_value, str) and next_value
-                    else None
-                )
+                if skipped:
+                    offset, limit = _cure_page_window(next_url)
+                    next_offset = offset + limit
+                    next_url = (
+                        _cure_window_url(next_url, next_offset, limit)
+                        if expected_count is not None and next_offset < expected_count
+                        else None
+                    )
+                else:
+                    next_value = payload.get("next")
+                    next_url = (
+                        urljoin(next_url, next_value)
+                        if isinstance(next_value, str) and next_value
+                        else None
+                    )
                 if next_url and self._page_delay_seconds:
                     self._sleep(self._page_delay_seconds)
         if total_written == 0:
             raise SourceValidationError("CURE reports export returned no records")
-        if expected_count is not None and total_written != expected_count:
+        if expected_count is not None and total_written + len(skipped_offsets) != expected_count:
             raise SourceValidationError(
-                f"CURE reports expected {expected_count} records but exported {total_written}"
+                f"CURE reports expected {expected_count} records but exported "
+                f"{total_written} and skipped {len(skipped_offsets)}"
+            )
+        if skipped_offsets:
+            request.progress.report(
+                ProgressUpdate(
+                    "downloading",
+                    f"CURE export skipped {len(skipped_offsets)} upstream records "
+                    f"at offsets {skipped_offsets} after isolated HTTP 500 responses",
+                    total_written + len(skipped_offsets),
+                    expected_count,
+                )
+            )
+        metadata: dict[str, Any] = {
+            "record_count": total_written,
+            "page_count": page_count,
+            "expected_count": expected_count,
+            "capture_complete": not skipped_offsets,
+            "skipped_record_count": len(skipped_offsets),
+            "skipped_record_offsets": skipped_offsets,
+            "version_method": "requested_capture_timestamp",
+        }
+        if skipped_offsets:
+            metadata["capture_warning"] = (
+                f"CURE export skipped {len(skipped_offsets)} record(s) "
+                f"at upstream offsets {skipped_offsets} (HTTP 500)"
             )
         return GeneratedArtifact(
             source_url=CURE_REPORTS_URL,
             upstream_urls=tuple(requested_urls),
-            metadata={
-                "record_count": total_written,
-                "page_count": page_count,
-                "expected_count": expected_count,
-                "version_method": "requested_capture_timestamp",
-            },
+            metadata=metadata,
         )
+
+    def _read_cure_page(
+        self, url: str, timeout: float, requested_urls: list[str]
+    ) -> tuple[Mapping[str, Any], list[Any], list[int]]:
+        """Split a persistently broken page until a bad singleton is identified."""
+        last_error: SourceAcquisitionError | None = None
+        for attempt in range(CURE_PAGE_ATTEMPTS):
+            if attempt:
+                self._sleep(self._page_delay_seconds)
+            requested_urls.append(url)
+            try:
+                response = self._http.get_json(
+                    url, timeout=timeout, headers=self._request_headers
+                )
+                payload = _require_mapping(response.payload, "CURE reports response")
+                return payload, _cure_results(payload), []
+            except SourceAcquisitionError as error:
+                if not _is_cure_server_error(error):
+                    raise
+                last_error = error
+        offset, limit = _cure_page_window(url)
+        if limit == 1:
+            return {}, [], [offset]
+        left_limit = limit // 2
+        right_limit = limit - left_limit
+        left, left_results, left_skipped = self._read_cure_page(
+            _cure_window_url(url, offset, left_limit), timeout, requested_urls
+        )
+        right, right_results, right_skipped = self._read_cure_page(
+            _cure_window_url(url, offset + left_limit, right_limit),
+            timeout,
+            requested_urls,
+        )
+        counts = {page["count"] for page in (left, right) if isinstance(page.get("count"), int)}
+        if not counts:
+            raise SourceValidationError(
+                f"CURE reports could not isolate an HTTP 500 to individual records on {url}"
+            ) from last_error
+        if len(counts) != 1:
+            raise SourceValidationError(
+                f"CURE reports count changed while isolating failed page {url}"
+            ) from last_error
+        return {"count": counts.pop()}, left_results + right_results, left_skipped + right_skipped
 
 
 GLYGEN_SEARCH_URL = "https://api.glygen.org/protein/search_simple/"
@@ -734,6 +806,35 @@ def _safe_cure_page_url(value: str) -> str:
     if parsed.scheme != "https" or parsed.hostname != "cure-api.ncats.io":
         raise SourceValidationError("CURE reports pagination returned an unsafe next URL")
     return value
+
+
+def _cure_page_window(url: str) -> tuple[int, int]:
+    query = parse_qs(urlsplit(_safe_cure_page_url(url)).query)
+    try:
+        offset = int(query.get("offset", ["0"])[0])
+        limit = int(query["limit"][0])
+    except (KeyError, ValueError, IndexError) as error:
+        raise SourceValidationError(f"CURE reports page has invalid pagination: {url}") from error
+    if offset < 0 or limit < 1:
+        raise SourceValidationError(f"CURE reports page has invalid pagination: {url}")
+    return offset, limit
+
+
+def _cure_window_url(url: str, offset: int, limit: int) -> str:
+    parsed = urlsplit(_safe_cure_page_url(url))
+    query = parse_qs(parsed.query)
+    query["offset"] = [str(offset)]
+    query["limit"] = [str(limit)]
+    return urlunsplit(parsed._replace(query=urlencode(query, doseq=True)))
+
+
+def _is_cure_server_error(error: SourceAcquisitionError) -> bool:
+    cause = error.__cause__
+    return (
+        isinstance(cause, requests.HTTPError)
+        and cause.response is not None
+        and cause.response.status_code == 500
+    )
 
 
 def _dark_kinome_rows(html: str) -> list[dict[str, str]]:
