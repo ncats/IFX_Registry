@@ -1,3 +1,5 @@
+import subprocess
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -42,6 +44,38 @@ def test_audit_client_exposes_advanced_catalog_when_needed() -> None:
     )
 
     assert cast(Any, client.catalog()) == expected
+
+
+def test_audit_client_connects_without_pyarrow() -> None:
+    script = """
+import builtins
+from pathlib import Path
+
+original_import = builtins.__import__
+
+def without_pyarrow(name, *args, **kwargs):
+    if name == "pyarrow" or name.startswith("pyarrow."):
+        raise ModuleNotFoundError("No module named 'pyarrow'", name="pyarrow")
+    return original_import(name, *args, **kwargs)
+
+builtins.__import__ = without_pyarrow
+
+from ifx_registry import RegistryAuditClient
+from ifx_registry.application.progress import NullProgressReporter
+from ifx_registry.domain.errors import InvalidDerivedBuildError
+from ifx_registry.infrastructure.recipes.surechembl import SurechemblPatentFamilyMentionsRecipe
+
+assert isinstance(RegistryAuditClient.connect(), RegistryAuditClient)
+try:
+    SurechemblPatentFamilyMentionsRecipe().build({}, Path('.'), NullProgressReporter())
+except InvalidDerivedBuildError as exc:
+    assert 'install ifx-registry[server]' in str(exc)
+    assert isinstance(exc.__cause__, ModuleNotFoundError)
+else:
+    raise AssertionError('SureChEMBL build accepted missing pyarrow')
+"""
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
 
 
 def test_audit_client_source_and_derived_conveniences_use_kind_qualified_roots() -> None:

@@ -9,9 +9,6 @@ from collections.abc import Iterator, Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
 from ifx_registry.application.derived_build_models import (
     DerivedRecipeProduct,
     MaterializedRecipeInput,
@@ -76,6 +73,7 @@ class SurechemblPatentFamilyMentionsRecipe(DerivedRecipe):
         destination: Path,
         progress: ProgressReporter,
     ) -> DerivedRecipeProduct:
+        pa, pq = _require_pyarrow()
         source = inputs["patent_discovery"]
         version = source.reference.ref.version.value
         if not re.match(r"^\d{4}", version):
@@ -160,6 +158,19 @@ def _required_directory(item: MaterializedRecipeInput) -> Path:
     return item.local_directory
 
 
+def _require_pyarrow() -> tuple[Any, Any]:
+    try:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+    except ModuleNotFoundError as exc:
+        if exc.name != "pyarrow" and not (exc.name or "").startswith("pyarrow."):
+            raise
+        raise InvalidDerivedBuildError(
+            "The SureChEMBL recipe requires pyarrow; install ifx-registry[server] to build it"
+        ) from exc
+    return pa, pq
+
+
 def _normalize_resolved_form(value: object) -> tuple[str, str] | None:
     if value is None:
         return None
@@ -174,6 +185,7 @@ def _normalize_resolved_form(value: object) -> tuple[str, str] | None:
 
 
 def _load_entity_targets(path: Path) -> tuple[dict[int, tuple[str, str]], str]:
+    _, pq = _require_pyarrow()
     targets: dict[int, tuple[str, str]] = {}
     parquet = pq.ParquetFile(path)
     columns = set(parquet.schema_arrow.names)
@@ -203,6 +215,7 @@ def _load_entity_targets(path: Path) -> tuple[dict[int, tuple[str, str]], str]:
 
 
 def _location_batches(path: Path) -> Iterator[Any]:
+    _, pq = _require_pyarrow()
     yield from pq.ParquetFile(path).iter_batches(columns=["patent_id", "entity_id"])
 
 
@@ -229,6 +242,7 @@ def _load_patent_metadata(
     min_publication_year: int,
     max_publication_year: int,
 ) -> dict[int, tuple[int, int]]:
+    _, pq = _require_pyarrow()
     metadata: dict[int, tuple[int, int]] = {}
     if not relevant_patent_ids:
         return metadata

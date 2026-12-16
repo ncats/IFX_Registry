@@ -303,7 +303,7 @@ def _orphanet_gene_associations_version(resource: DownloadedResource) -> SourceV
     try:
         for event, element in ET.iterparse(resource.path, events=("start", "end")):
             tag = element.tag.rsplit("}", 1)[-1]
-            if event == "start" and tag == "JDBOR":
+            if event == "start" and tag in {"JDBOR", "NJDBOR"}:
                 exported_at = element.get("date")
             elif event == "start" and tag == "DisorderList":
                 declared_disorders = element.get("count")
@@ -481,7 +481,7 @@ INSPECTED_FILE_SOURCES: dict[str, InspectedFileSourceDefinition] = {
             "orphanet_gene_associations.xml",
         ),
         "https://sciences.orphadata.com/genes/",
-        "Downloads the XML and reads its embedded JDBOR export date.",
+        "Downloads the XML and reads its embedded JDBOR or NJDBOR export date.",
         _orphanet_gene_associations_version,
     ),
     "clingen_gene_validity": InspectedFileSourceDefinition(

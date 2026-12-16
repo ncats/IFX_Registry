@@ -39,8 +39,12 @@ def test_ordo_page_identifies_english_release_and_owl_confirms_it(tmp_path: Path
         validate_ordo_file(owl, "5.0")
 
 
+@pytest.mark.parametrize(
+    ("root", "exported_at"),
+    [("JDBOR", "2026-06-23 07:57:31"), ("NJDBOR", "2026-12-14 08:14:04")],
+)
 def test_orphadata_xml_uses_embedded_export_date_and_checks_completeness(
-    tmp_path: Path,
+    tmp_path: Path, root: str, exported_at: str
 ) -> None:
     definition = INSPECTED_FILE_SOURCES["orphanet_gene_associations"]
     assert definition.dataset.source == "orphanet"
@@ -48,17 +52,17 @@ def test_orphadata_xml_uses_embedded_export_date_and_checks_completeness(
     assert definition.file.name == "orphanet_gene_associations.xml"
     xml = tmp_path / "orphanet_gene_associations.xml"
     xml.write_text(
-        '<JDBOR date="2026-06-23 07:57:31"><DisorderList count="1">'
-        '<Disorder id="1"/></DisorderList></JDBOR>', encoding="utf-8",
+        f'<{root} date="{exported_at}"><DisorderList count="1">'
+        f'<Disorder id="1"/></DisorderList></{root}>', encoding="utf-8",
     )
     resource = DownloadedResource(xml, HttpMetadata("https://example.org", {}))
     version = _orphanet_gene_associations_version(resource)
-    assert version.value == "2026-06-23"
+    assert version.value == exported_at[:10]
     assert version.evidence["disorders"] == 1
     xml.write_text(xml.read_text().replace('count="1"', 'count="2"'), encoding="utf-8")
     with pytest.raises(SourceValidationError, match="declared 2"):
         _orphanet_gene_associations_version(resource)
-    xml.write_text(xml.read_text()[:-8], encoding="utf-8")
+    xml.write_text(xml.read_text().replace(f"</{root}>", ""), encoding="utf-8")
     with pytest.raises(SourceValidationError, match="Could not parse"):
         _orphanet_gene_associations_version(resource)
 
