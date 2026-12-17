@@ -1,13 +1,17 @@
 """Version and content checks for Orphadata's two independent sources."""
 
+import hashlib
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
-from ifx_registry.domain.errors import SourceValidationError
-from ifx_registry.infrastructure.http import DownloadedResource, HttpMetadata
+from ifx_registry.application.contracts import FetchRequest, VersionProbeRequest
+from ifx_registry.domain.errors import SourceValidationError, VersionMismatchError
+from ifx_registry.infrastructure.http import DownloadedResource, HttpGateway, HttpMetadata
 from ifx_registry.infrastructure.sources.inspected_files import (
     INSPECTED_FILE_SOURCES,
+    InspectedFileSource,
     _orphanet_gene_associations_version,
 )
 from ifx_registry.infrastructure.sources.orphanet import (
@@ -43,7 +47,7 @@ def test_ordo_page_identifies_english_release_and_owl_confirms_it(tmp_path: Path
     ("root", "exported_at"),
     [("JDBOR", "2026-06-23 07:57:31"), ("NJDBOR", "2026-12-14 08:14:04")],
 )
-def test_orphadata_xml_uses_embedded_export_date_and_checks_completeness(
+def test_orphadata_xml_uses_export_date_and_hash_and_checks_completeness(
     tmp_path: Path, root: str, exported_at: str
 ) -> None:
     definition = INSPECTED_FILE_SOURCES["orphanet_gene_associations"]
@@ -57,14 +61,41 @@ def test_orphadata_xml_uses_embedded_export_date_and_checks_completeness(
     )
     resource = DownloadedResource(xml, HttpMetadata("https://example.org", {}))
     version = _orphanet_gene_associations_version(resource)
-    assert version.value == exported_at[:10]
+    digest = hashlib.sha256(xml.read_bytes()).hexdigest()
+    assert version.value == f"{exported_at[:10]}-{digest[:16]}"
+    assert version.evidence["type"] == "xml_export_date_sha256"
+    assert version.evidence["sha256"] == digest
     assert version.evidence["disorders"] == 1
+    xml.write_text(xml.read_text().replace('id="1"', 'id="2"'), encoding="utf-8")
+    changed = _orphanet_gene_associations_version(resource)
+    assert changed.version_date == version.version_date
+    assert changed.value != version.value
     xml.write_text(xml.read_text().replace('count="1"', 'count="2"'), encoding="utf-8")
     with pytest.raises(SourceValidationError, match="declared 2"):
         _orphanet_gene_associations_version(resource)
     xml.write_text(xml.read_text().replace(f"</{root}>", ""), encoding="utf-8")
     with pytest.raises(SourceValidationError, match="Could not parse"):
         _orphanet_gene_associations_version(resource)
+
+
+def test_orphadata_fetch_rejects_changed_bytes_with_same_export_date(tmp_path: Path) -> None:
+    definition = INSPECTED_FILE_SOURCES["orphanet_gene_associations"]
+    payload = (
+        b'<NJDBOR date="2026-12-14 08:14:04"><DisorderList count="1">'
+        b'<Disorder id="1"/></DisorderList></NJDBOR>'
+    )
+    http = Mock(spec=HttpGateway)
+
+    def download(url: str, destination: Path, *, timeout: float) -> DownloadedResource:
+        destination.write_bytes(payload)
+        return DownloadedResource(destination, HttpMetadata(url, {}))
+
+    http.download.side_effect = download
+    source = InspectedFileSource(http, definition)
+    expected = source.discover_latest(VersionProbeRequest())
+    payload = payload.replace(b'id="1"', b'id="2"')
+    with pytest.raises(VersionMismatchError, match="Expected orphanet:gene_associations"):
+        source.fetch(FetchRequest(tmp_path, expected_version=expected))
 
 
 def test_ordo_listing_requires_a_release() -> None:
