@@ -328,12 +328,21 @@ def _orphanet_gene_associations_version(resource: DownloadedResource) -> SourceV
             f"Orphadata gene-association XML has {disorders} disorders; "
             f"declared {declared_disorders}"
         )
+    try:
+        with resource.path.open("rb") as handle:
+            digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    except OSError as error:
+        raise SourceValidationError(
+            f"Could not hash Orphadata gene-association XML: {error}"
+        ) from error
+    export_date = exported.date()
     return SourceVersion(
-        exported.date().isoformat(),
-        version_date=exported.date(),
+        f"{export_date.isoformat()}-{digest[:16]}",
+        version_date=export_date,
         evidence={
-            "type": "xml_export_date",
+            "type": "xml_export_date_sha256",
             "exported_at": exported_at,
+            "sha256": digest,
             "disorders": disorders,
         },
     )
@@ -481,7 +490,7 @@ INSPECTED_FILE_SOURCES: dict[str, InspectedFileSourceDefinition] = {
             "orphanet_gene_associations.xml",
         ),
         "https://sciences.orphadata.com/genes/",
-        "Downloads the XML and reads its embedded JDBOR or NJDBOR export date.",
+        "Downloads the XML and identifies it by export date and SHA-256 content hash.",
         _orphanet_gene_associations_version,
     ),
     "clingen_gene_validity": InspectedFileSourceDefinition(
